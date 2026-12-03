@@ -2,59 +2,74 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Wisp client</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Scramjet</title>
 <style>
-  body { font: 16px system-ui, sans-serif; max-width: 34rem; margin: 12vh auto; padding: 0 1rem; }
-  input, button { font: inherit; padding: .6rem; width: 100%; box-sizing: border-box; margin: .25rem 0; }
-  #status { min-height: 1.4em; } small { color: #777; }
+  html, body { height: 100%; margin: 0; font: 16px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  form { display: flex; gap: .4rem; padding: .5rem; border-bottom: 1px solid #8884; flex-wrap: wrap; }
+  input, button { font: inherit; padding: .45rem .6rem; }
+  #wisp { flex: 1 1 14rem; } #url { flex: 3 1 18rem; }
+  iframe { flex: 1; border: 0; width: 100%; }
+  #status { padding: 0 .6rem; min-height: 1.3em; color: #c33; font-size: .9em; }
 </style>
 </head>
 <body>
-  <h1>Wisp client</h1>
   <form id="f">
-    <label>Wisp server <input id="wisp" placeholder="wss://example.com/wisp/" required></label>
-    <label>URL <input id="url" placeholder="https://example.com" required></label>
+    <input id="wisp" placeholder="wss://your-wisp-server/wisp/" required>
+    <input id="url" placeholder="https://example.com" required>
     <button>Go</button>
+    <button type="button" id="back">←</button>
+    <button type="button" id="fwd">→</button>
+    <button type="button" id="reload">⟳</button>
   </form>
-  <p id="status"></p>
-  <small>Needs https (or localhost) for service workers. Use wss:// for the Wisp server.</small>
-<script>
-const $ = (id) => document.getElementById(id);
-const status = (t) => ($("status").textContent = t);
-const dir = location.pathname.replace(/[^/]*$/, ""); // works at / or under /repo/
-const b64e = (s) => btoa(String.fromCharCode(...new TextEncoder().encode(s)))
-  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  <div id="status"></div>
+  <iframe id="proxy-frame"></iframe>
 
-$("wisp").value = localStorage.getItem("wisp") || "";
+  <script src="/scramjet/scramjet.js"></script>
+  <script src="/controller/controller.api.js"></script>
+  <script src="/libcurl/index.js"></script>
+  <script>
+  const $ = (id) => document.getElementById(id);
+  const status = (t) => ($("status").textContent = t);
+  $("wisp").value = localStorage.getItem("wisp") || "";
 
-async function start(wisp, url) {
-  if (!("serviceWorker" in navigator)) throw new Error("Service workers unavailable (need https or localhost)");
-  // The Wisp URL lives in the worker's own URL, so it survives the worker being stopped and restarted.
-  const reg = await navigator.serviceWorker.register(`${dir}sw.js?wisp=${encodeURIComponent(wisp)}`, { scope: dir });
-  const sw = reg.installing || reg.waiting || reg.active;
-  await new Promise((resolve, reject) => {
-    const check = () => {
-      if (sw.state === "activated") resolve();
-      else if (sw.state === "redundant") reject(new Error("Service worker failed to install"));
-    };
-    sw.addEventListener("statechange", check);
-    check();
+  let controller = null, frame = null, currentWisp = null;
+
+  async function getServiceWorker() {
+    const registration = await navigator.serviceWorker.register("/sw.js");
+    await navigator.serviceWorker.ready;
+    return navigator.serviceWorker.controller ?? registration.active;
+  }
+
+  async function ensure(wisp) {
+    const { Controller } = $scramjetController;
+    const transport = new LibcurlTransport.LibcurlClient({ wisp });
+    if (!controller) {
+      controller = new Controller({ serviceworker: await getServiceWorker(), transport });
+      await controller.wait();
+      frame = controller.createFrame($("proxy-frame"));
+    } else if (wisp !== currentWisp) {
+      controller.setTransport(transport);
+    }
+    currentWisp = wisp;
+  }
+
+  $("f").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const wisp = $("wisp").value.trim();
+    let url = $("url").value.trim();
+    if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+    try {
+      status("");
+      localStorage.setItem("wisp", wisp);
+      await ensure(wisp);
+      frame.go(new URL(url).href);
+    } catch (err) { status("Error: " + err.message); console.error(err); }
   });
-  location.href = dir + "p/" + b64e(url);
-}
-
-$("f").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const wisp = $("wisp").value.trim();
-  let url = $("url").value.trim();
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
-  try {
-    status("Starting…");
-    localStorage.setItem("wisp", wisp);
-    await start(wisp, new URL(url).href);
-  } catch (err) { status("Error: " + err.message); }
-});
-</script>
+  $("back").onclick = () => frame && frame.back();
+  $("fwd").onclick = () => frame && frame.forward();
+  $("reload").onclick = () => frame && frame.reload();
+  </script>
 </body>
 </html>

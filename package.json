@@ -1,0 +1,15 @@
+{
+  "name": "scramjet-static",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node copy-deps.mjs",
+    "preview": "npx serve public",
+    "deploy:cf": "npm run build && npx wrangler deploy"
+  },
+  "dependencies": {
+    "@mercuryworkshop/libcurl-transport": "latest",
+    "@mercuryworkshop/scramjet-controller": "latest"
+  }
+}
