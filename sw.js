@@ -19,6 +19,65 @@ const init = () => (ready ||= (async () => {
   await libcurl.load_wasm(LIBCURL_BASE + "libcurl.wasm");
 })().catch((e) => { ready = null; throw e; }));
 
+const DEBUG = true; // logs every proxied request to the service worker console
+const log = (...a) => { if (DEBUG) console.log("[proxy]", ...a); };
+
+// ---- cookie jar (persisted in IndexedDB so it survives the worker being stopped) ----
+const kv = {
+  db: () => new Promise((res, rej) => { const r = indexedDB.open("jar", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }),
+  async get(k) { try { const db = await this.db(); return await new Promise((res) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); } catch { return undefined; } },
+  async set(k, v) { try { const db = await this.db(); await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = res; }); } catch {} },
+};
+let jar = null;
+const loadJar = async () => (jar ||= (await kv.get("jar")) || []);
+
+function parseSetCookie(line, url) {
+  const [pair, ...attrs] = line.split(";");
+  const i = pair.indexOf("=");
+  if (i < 1) return null;
+  const c = { name: pair.slice(0, i).trim(), value: pair.slice(i + 1).trim(), domain: url.hostname, hostOnly: true,
+    path: url.pathname.slice(0, url.pathname.lastIndexOf("/")) || "/", secure: false, expires: null };
+  for (const a of attrs) {
+    const [k, ...v] = a.split("=");
+    const key = k.trim().toLowerCase(), val = v.join("=").trim();
+    if (key === "domain" && val) { c.domain = val.replace(/^\./, "").toLowerCase(); c.hostOnly = false; }
+    else if (key === "path" && val.startsWith("/")) c.path = val;
+    else if (key === "secure") c.secure = true;
+    else if (key === "max-age") { const n = parseInt(val, 10); if (!isNaN(n)) c.expires = Date.now() + n * 1000; }
+    else if (key === "expires" && c.expires === null) { const t = Date.parse(val); if (!isNaN(t)) c.expires = t; }
+  }
+  if (!c.hostOnly && !(url.hostname === c.domain || url.hostname.endsWith("." + c.domain))) return null;
+  return c;
+}
+
+async function storeCookies(res, url) {
+  const lines = res.raw_headers
+    ? res.raw_headers.filter(([k]) => k.toLowerCase() === "set-cookie").map(([, v]) => v)
+    : (res.headers.getSetCookie?.() || []);
+  if (!lines.length) return;
+  const j = await loadJar();
+  for (const line of lines) {
+    const c = parseSetCookie(line, url);
+    if (!c) continue;
+    const idx = j.findIndex((x) => x.name === c.name && x.domain === c.domain && x.path === c.path);
+    if (idx >= 0) j.splice(idx, 1);
+    if (c.expires === null || c.expires > Date.now()) j.push(c);
+  }
+  await kv.set("jar", j);
+}
+
+async function cookieHeader(url) {
+  const j = await loadJar();
+  const now = Date.now();
+  return j
+    .filter((c) => (c.expires === null || c.expires > now)
+      && (c.hostOnly ? url.hostname === c.domain : (url.hostname === c.domain || url.hostname.endsWith("." + c.domain)))
+      && (url.pathname === c.path || url.pathname.startsWith(c.path.endsWith("/") ? c.path : c.path + "/"))
+      && (!c.secure || url.protocol === "https:"))
+    .sort((a, b) => b.path.length - a.path.length)
+    .map((c) => `${c.name}=${c.value}`).join("; ");
+}
+
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 
@@ -39,6 +98,8 @@ const rewriteCSS = (css, base) => css
   .replace(/@import\s+(['"])([^'"]+)\1/gi, (m, q, u) => `@import ${q}${rw(u, base)}${q}`);
 
 function rewriteTag(tag, base) {
+  if (/^<meta\b/i.test(tag) && /http-equiv\s*=\s*["']?refresh/i.test(tag))
+    tag = tag.replace(/(content\s*=\s*["'][^"']*?url\s*=\s*)([^"';]+)/i, (m, a, u) => a + rw(u.trim().replace(/^['"]|['"]$/g, ""), base));
   tag = tag.replace(/\s(?:integrity|nonce|crossorigin)(?:=("[^"]*"|'[^']*'))?/gi, "");
   tag = tag.replace(/\b(srcset|imagesrcset)=("([^"]*)"|'([^']*)')/gi, (m, a, q, d, s) => {
     const out = (d ?? s).replace(/&amp;/g, "&").split(",").map((part) => {
@@ -128,7 +189,11 @@ self.addEventListener("fetch", (e) => {
 async function handle(req, url) {
   let target;
   if (url.pathname.startsWith(PREFIX)) {
-    try { target = dec(url.pathname); } catch { return new Response("Bad URL", { status: 400 }); }
+    try {
+      const t = new URL(dec(url.pathname));
+      if (url.search) t.search = url.search; // GET forms append ?q=... to the action URL; it replaces the original query
+      target = t.href;
+    } catch { return new Response("Bad URL", { status: 400 }); }
   } else {
     // un-rewritten request from a proxied page: resolve against the page's real URL
     target = new URL(url.pathname + url.search, dec(new URL(req.referrer).pathname)).href;
@@ -140,12 +205,17 @@ async function handle(req, url) {
   for (const [k, v] of req.headers)
     if (!["host", "origin", "referer", "cookie", "content-length"].includes(k)) headers[k] = v;
   headers["referer"] = new URL(target).origin + "/"; // image CDNs often hotlink-check
+  const ck = await cookieHeader(new URL(target));
+  if (ck) headers["cookie"] = ck;
 
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
 
   let res;
   try { res = await libcurl.fetch(target, { method: req.method, headers, body, redirect: "manual" }); }
   catch (err) { return new Response("Proxy fetch failed: " + err, { status: 502 }); }
+
+  await storeCookies(res, new URL(target));
+  log(req.method, target, res.status, res.headers.get("location") || "");
 
   const loc = res.headers.get("location");
   if (res.status >= 300 && res.status < 400 && loc)
