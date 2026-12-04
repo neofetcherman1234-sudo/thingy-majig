@@ -10,12 +10,15 @@ const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "im
   avif: "image/avif", svg: "image/svg+xml", ico: "image/x-icon", mp4: "video/mp4", m4v: "video/mp4",
   webm: "video/webm", mov: "video/quicktime", mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", wav: "audio/wav" };
 
-function realPath(reqUrl) {
+function realHref(reqUrl) {
   try {
     const rest = reqUrl.slice(location.origin.length + __uv$config.prefix.length).split("#")[0];
-    return new URL(__uv$config.decodeUrl(rest)).pathname;
+    return new URL(__uv$config.decodeUrl(rest)).href;
   } catch { return ""; }
 }
+const realPath = (reqUrl) => { try { return new URL(realHref(reqUrl)).pathname; } catch { return ""; } };
+
+const DEBUG = true; // logs failures and video chunk requests to the service worker console
 
 async function fixup(req, res) {
   const media = ["image", "video", "audio"].includes(req.destination);
@@ -55,6 +58,11 @@ async function fixup(req, res) {
 async function handleRequest(event) {
   if (!uv.route(event)) return fetch(event.request);
   const res = await uv.fetch(event);
+  if (DEBUG) {
+    const href = realHref(event.request.url);
+    if (res.status >= 400 || /videoplayback|googlevideo/.test(href))
+      console.log("[uv]", event.request.method, res.status, res.headers.get("content-type"), href.slice(0, 160));
+  }
   try { return await fixup(event.request, res); } catch { return res; }
 }
 
