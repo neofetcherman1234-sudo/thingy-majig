@@ -7,13 +7,22 @@
 <style>
   html, body { height: 100%; margin: 0; font: 16px system-ui, sans-serif; }
   body { display: flex; flex-direction: column; }
-  form { display: flex; gap: .4rem; padding: .5rem; border-bottom: 1px solid #8884; flex-wrap: wrap; }
+  form.top { display: flex; gap: .4rem; padding: .5rem; border-bottom: 1px solid #8884; flex-wrap: wrap; }
   input, button { font: inherit; padding: .45rem .6rem; }
   #wisp { flex: 1 1 14rem; } #url { flex: 3 1 18rem; }
-  iframe { flex: 1; border: 0; width: 100%; }
+  iframe#frame { flex: 1; border: 0; width: 100%; min-height: 8rem; }
   #status { padding: 0 .6rem; min-height: 1.3em; color: #c33; font-size: .9em; }
-  #diag { margin: 0; padding: .5rem .6rem; font: 12px ui-monospace, monospace; white-space: pre-wrap; background: #8881; }
-  #diag:empty { display: none; }
+  details#tools { border-bottom: 1px solid #8884; font-size: 14px; }
+  summary { padding: .35rem .6rem; cursor: pointer; }
+  summary small { color: #888; margin-left: .5rem; }
+  .tools { padding: 0 .6rem .5rem; max-height: 40vh; overflow: auto; }
+  .row { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; margin: .3rem 0; }
+  .row input[type=text], #turl { flex: 1 1 16rem; }
+  .row button { padding: .3rem .55rem; font-size: 13px; }
+  #log, #diag { font: 12px ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; background: #8881; padding: .3rem .5rem; }
+  #log { max-height: 22vh; overflow: auto; }
+  #log div.bad { color: #d33; } #log div.warn { color: #b80; } #log div.sys { color: #888; }
+  #diag:empty { display: none; } #twisp-out { font-size: 13px; }
 </style>
 </head>
 <body>
@@ -24,41 +33,149 @@
     else if (e.filename) __errs.push(e.message + " (" + e.filename.split("/").pop() + ":" + e.lineno + ")");
   }, true);
   </script>
-  <form id="f">
+
+  <form class="top" id="f">
     <input id="wisp" placeholder="wss://your-wisp-server/wisp/" required>
     <input id="url" placeholder="https://example.com" required>
     <button>Go</button>
     <button type="button" id="reload">⟳</button>
   </form>
   <div id="status"></div>
-  <pre id="diag"></pre>
-  <div style="padding:0 .6rem;font-size:11px;color:#888">uv build 2</div>
+
+  <details id="tools" open>
+    <summary>Tools: connection log &amp; tests <small>uv build 3</small></summary>
+    <div class="tools">
+      <div class="row">
+        <button id="twisp" type="button">Test Wisp</button>
+        <button id="tfiles" type="button">Check files</button>
+        <span id="twisp-out"></span>
+      </div>
+      <form class="row" id="tf">
+        <input type="text" id="turl" placeholder="URL to test through the proxy (loads in a hidden frame)">
+        <button>Test URL</button>
+      </form>
+      <div class="row">presets:
+        <button type="button" data-u="https://example.com/">page</button>
+        <button type="button" data-u="https://www.gstatic.com/webp/gallery/1.webp">image</button>
+        <button type="button" data-u="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4">video</button>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="fErr"> errors only</label>
+        <label><input type="checkbox" id="fMedia"> media only</label>
+        <button type="button" id="copy">Copy report</button>
+        <button type="button" id="clear">Clear</button>
+        <span id="count"></span>
+      </div>
+      <div id="log"></div>
+      <pre id="diag"></pre>
+    </div>
+  </details>
+
   <iframe id="frame" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+  <iframe id="probe" hidden></iframe>
 
   <script src="/uv/uv.bundle.js"></script>
   <script src="/uv/uv.config.js"></script>
   <script src="/baremux/index.js"></script>
   <script>
+  const BUILD = "uv build 3";
   const $ = (id) => document.getElementById(id);
   const status = (t) => ($("status").textContent = t);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const normWisp = (w) => w.trim().replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
   $("wisp").value = localStorage.getItem("wisp") || "";
 
+  // ---------- connection log ----------
+  const lines = [];
+  let pending = false;
+  const hms = (t) => new Date(t).toTimeString().slice(0, 8);
+  const size = (n) => { n = parseInt(n, 10); return isNaN(n) ? "-" : n < 1024 ? n + "B" : n < 1048576 ? (n / 1024).toFixed(0) + "KB" : (n / 1048576).toFixed(1) + "MB"; };
+  const isMedia = (o) => ["image", "video", "audio"].includes(o.dest) || /videoplayback|googlevideo/.test(o.url || "") || /^(image|video|audio)\//.test(o.type || "");
+  function addLine(text, { bad = false, media = false, cls = "" } = {}) {
+    lines.push({ text, bad, media, cls: cls || (bad ? "bad" : "") });
+    if (lines.length > 1000) lines.splice(0, 200);
+    if (!pending) { pending = true; requestAnimationFrame(render); }
+  }
+  function render() {
+    pending = false;
+    const err = $("fErr").checked, med = $("fMedia").checked, box = $("log");
+    const view = lines.filter((l) => (!err || l.bad) && (!med || l.media));
+    box.textContent = "";
+    for (const l of view.slice(-300)) { const d = document.createElement("div"); d.className = l.cls; d.textContent = l.text; box.appendChild(d); }
+    $("count").textContent = `${view.length}/${lines.length} lines`;
+    box.scrollTop = box.scrollHeight;
+  }
+  const sys = (msg) => addLine(`${hms(Date.now())}  ${msg}`, { cls: "sys" });
+  $("fErr").onchange = $("fMedia").onchange = render;
+  $("clear").onclick = () => { lines.length = 0; render(); };
+
+  const ch = new BroadcastChannel("uv-log");
+  ch.onmessage = (e) => {
+    const o = e.data;
+    if (o.kind === "sw") return sys("SW: " + o.msg);
+    if (o.kind === "error")
+      return addLine(`${hms(o.t)}  ERR ${o.method} [${o.dest || "-"}] ${o.ms}ms ${o.url}  -> ${o.msg}`, { bad: true, media: isMedia(o) });
+    const bad = o.status >= 400;
+    addLine(`${hms(o.t)}  ${o.status} ${o.method} ${(o.type || "-").split(";")[0]} ${size(o.len)} ${o.ms}ms [${o.dest || o.mode}]` +
+      `${o.range ? " range=" + o.range : ""} ${o.url}${o.note ? "  (" + o.note + ")" : ""}`,
+      { bad, media: isMedia(o), cls: bad ? "bad" : o.note ? "warn" : "" });
+  };
+
+  $("copy").onclick = async () => {
+    const text = [BUILD, navigator.userAgent, `secureContext=${isSecureContext} serviceWorker=${"serviceWorker" in navigator}`,
+      `wisp=${$("wisp").value}`, "--- log ---", ...lines.map((l) => l.text)].join("\n");
+    try { await navigator.clipboard.writeText(text); }
+    catch { const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select(); document.execCommand("copy"); t.remove(); }
+    sys("report copied to clipboard");
+  };
+
+  // ---------- Wisp test ----------
+  function testWisp(url) {
+    return new Promise((resolve) => {
+      const t0 = performance.now();
+      let ws, opened = null, done = false;
+      const finish = (ok, msg) => { if (done) return; done = true; clearTimeout(timer); try { ws.close(); } catch {} resolve({ ok, msg }); };
+      try { ws = new WebSocket(url); } catch (e) { return resolve({ ok: false, msg: "invalid URL: " + e.message }); }
+      ws.binaryType = "arraybuffer";
+      const timer = setTimeout(() => finish(false, `no data within 8s (readyState ${ws.readyState}${opened === null ? ", never opened" : ", opened but server sent nothing"})`), 8000);
+      ws.onopen = () => { opened = Math.round(performance.now() - t0); };
+      ws.onmessage = (e) => {
+        if (typeof e.data === "string") return finish(false, "server sent text, so it is not a Wisp server");
+        const b = new Uint8Array(e.data), type = b[0];
+        const name = type === 3 ? "CONTINUE (Wisp v1)" : type === 5 ? "INFO (Wisp v2)" : "unexpected type 0x" + type.toString(16);
+        finish(type === 3 || type === 5, `connected in ${opened}ms, first packet: ${name}, ${b.length}B${type === 3 || type === 5 ? ". Looks like a working Wisp server." : ""}`);
+      };
+      ws.onclose = (e) => finish(false, opened === null
+        ? `could not connect (code ${e.code}). Check wss://, the TLS certificate, and nginx Upgrade headers`
+        : `opened after ${opened}ms, then closed before sending anything (code ${e.code})`);
+    });
+  }
+  $("twisp").onclick = async () => {
+    const w = normWisp($("wisp").value);
+    if (!/^wss?:\/\//i.test(w)) { $("twisp-out").textContent = "enter a ws:// or wss:// URL first"; return; }
+    $("twisp-out").textContent = "testing…";
+    const r = await testWisp(w);
+    $("twisp-out").textContent = (r.ok ? "OK: " : "FAIL: ") + r.msg;
+    addLine(`${hms(Date.now())}  WISP TEST ${w}: ${r.msg}`, { bad: !r.ok, cls: r.ok ? "sys" : "bad" });
+  };
+
+  // ---------- file check ----------
   async function diagnose() {
-    const lines = [];
+    const out = [];
     for (const p of ["/uv/uv.bundle.js", "/uv/uv.config.js", "/uv/uv.client.js", "/uv/uv.handler.js", "/uv/uv.sw.js",
       "/baremux/index.js", "/baremux/worker.js", "/epoxy/index.mjs", "/sw.js"]) {
-      try {
-        const r = await fetch(p, { cache: "no-store" });
-        lines.push(`${p}: ${r.status} ${(await r.arrayBuffer()).byteLength}B`);
-      } catch (e) { lines.push(`${p}: ${e.message}`); }
+      try { const r = await fetch(p, { cache: "no-store" }); out.push(`${p}: ${r.status} ${(await r.arrayBuffer()).byteLength}B`); }
+      catch (e) { out.push(`${p}: ${e.message}`); }
     }
-    lines.push("globals: " + ["Ultraviolet", "__uv$config", "BareMux"].map((n) => `${n}=${typeof window[n]}`).join(" "));
-    for (const x of window.__errs) lines.push("error: " + x);
-    return lines.join("\n");
+    out.push("globals: " + ["Ultraviolet", "__uv$config", "BareMux"].map((n) => `${n}=${typeof window[n]}`).join(" "));
+    for (const x of window.__errs) out.push("error: " + x);
+    return out.join("\n");
   }
   const showDiag = async () => { $("diag").textContent = await diagnose(); };
+  $("tfiles").onclick = showDiag;
   if (typeof Ultraviolet === "undefined" || typeof BareMux === "undefined") showDiag();
 
+  // ---------- proxy setup ----------
   async function registerSW() {
     if (!("serviceWorker" in navigator)) throw new Error("Service workers unavailable (need https or localhost)");
     const reg = await navigator.serviceWorker.register("/sw.js", { scope: __uv$config.prefix });
@@ -78,24 +195,74 @@
     if (typeof Ultraviolet === "undefined" || typeof BareMux === "undefined") throw new Error("UV or BareMux bundle did not load (details below)");
     await registerSW();
     conn ||= new BareMux.BareMuxConnection("/baremux/worker.js");
-    if (wisp !== currentWisp) { await conn.setTransport("/epoxy/index.mjs", [{ wisp }]); currentWisp = wisp; }
+    if (wisp !== currentWisp) {
+      await conn.setTransport("/epoxy/index.mjs", [{ wisp }]);
+      currentWisp = wisp;
+      sys(`transport set (epoxy), wisp=${wisp}`);
+    }
   }
 
-  let lastUrl = "";
   async function go() {
-    const wisp = $("wisp").value.trim();
+    const wisp = normWisp($("wisp").value);
     let url = $("url").value.trim();
     if (!/^https?:\/\//i.test(url)) url = "https://" + url;
     try {
       status("");
       localStorage.setItem("wisp", wisp);
       await ensure(wisp);
-      lastUrl = new URL(url).href;
-      $("frame").src = __uv$config.prefix + __uv$config.encodeUrl(lastUrl);
-    } catch (err) { status("Error: " + err.message); console.error(err); window.__errs.push("go failed: " + (err && err.stack || err)); showDiag(); }
+      const href = new URL(url).href;
+      sys("GO " + href);
+      $("frame").src = __uv$config.prefix + __uv$config.encodeUrl(href);
+    } catch (err) {
+      status("Error: " + err.message); console.error(err);
+      addLine(`${hms(Date.now())}  GO failed: ${err.message}`, { bad: true });
+      window.__errs.push("go failed: " + (err && err.stack || err)); showDiag();
+    }
   }
   $("f").addEventListener("submit", (e) => { e.preventDefault(); go(); });
   $("reload").onclick = () => { try { $("frame").contentWindow.location.reload(); } catch { go(); } };
+
+  // ---------- URL tester (loads the URL in a hidden frame and reports what happened) ----------
+  let probing = false;
+  async function probe(url) {
+    if (probing) return;
+    probing = true;
+    try {
+      const wisp = normWisp($("wisp").value);
+      if (!/^wss?:\/\//i.test(wisp)) { addLine("TEST: enter your Wisp URL first", { bad: true }); return; }
+      url = url.trim();
+      if (!url) return;
+      if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+      url = new URL(url).href;
+      sys("TEST " + url);
+      try { await ensure(wisp); } catch (e) { addLine(`TEST setup failed: ${e.message}`, { bad: true }); return; }
+      const f = $("probe"), t0 = performance.now();
+      const timedOut = await new Promise((res) => {
+        const to = setTimeout(() => res(true), 25000);
+        f.onload = () => { clearTimeout(to); res(false); };
+        f.src = __uv$config.prefix + __uv$config.encodeUrl(url);
+      });
+      const ms = Math.round(performance.now() - t0);
+      await sleep(2500); // let subresources and media start
+      let info = "";
+      try {
+        const d = f.contentDocument;
+        info = `type=${d.contentType} title="${(d.title || "").slice(0, 60)}"`;
+        const img = d.querySelector("img");
+        if (img) info += ` image=${img.naturalWidth}x${img.naturalHeight}${img.naturalWidth ? "" : " (NOT DECODED)"}`;
+        const v = d.querySelector("video");
+        if (v) info += ` video: readyState=${v.readyState} duration=${isFinite(v.duration) ? v.duration.toFixed(1) + "s" : "?"} error=${v.error ? v.error.code + " " + (v.error.message || "") : "none"}`;
+        const txt = ((d.body && d.body.innerText) || "").trim().replace(/\s+/g, " ").slice(0, 100);
+        if (txt) info += ` text="${txt}"`;
+      } catch (e) { info = "cannot inspect frame: " + e.message; }
+      addLine(`${hms(Date.now())}  TEST RESULT ${timedOut ? "TIMEOUT after 25s" : "loaded"} in ${ms}ms: ${info}`, { bad: timedOut, cls: timedOut ? "bad" : "sys" });
+      f.src = "about:blank";
+    } finally { probing = false; }
+  }
+  $("tf").addEventListener("submit", (e) => { e.preventDefault(); probe($("turl").value); });
+  document.querySelectorAll("[data-u]").forEach((b) => (b.onclick = () => { $("turl").value = b.dataset.u; probe(b.dataset.u); }));
+
+  sys(BUILD + " ready");
   </script>
 </body>
 </html>
