@@ -1,6 +1,6 @@
 services:
   - type: web
     runtime: static
-    name: scramjet-static
+    name: uv-static
     buildCommand: npm install && npm run build
     staticPublishPath: ./public
