@@ -43,11 +43,12 @@
   <div id="status"></div>
 
   <details id="tools" open>
-    <summary>Tools: connection log &amp; tests <small>uv build 3</small></summary>
+    <summary>Tools: connection log &amp; tests <small>uv build 4</small></summary>
     <div class="tools">
       <div class="row">
         <button id="twisp" type="button">Test Wisp</button>
         <button id="tfiles" type="button">Check files</button>
+        <button id="treconnect" type="button">Reconnect transport</button>
         <span id="twisp-out"></span>
       </div>
       <form class="row" id="tf">
@@ -78,12 +79,12 @@
   <script src="/uv/uv.config.js"></script>
   <script src="/baremux/index.js"></script>
   <script>
-  const BUILD = "uv build 3";
+  const BUILD = "uv build 4";
   const $ = (id) => document.getElementById(id);
   const status = (t) => ($("status").textContent = t);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const normWisp = (w) => w.trim().replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
-  $("wisp").value = localStorage.getItem("wisp") || "";
+  try { $("wisp").value = localStorage.getItem("wisp") || ""; } catch {}
 
   // ---------- connection log ----------
   const lines = [];
@@ -202,13 +203,26 @@
     }
   }
 
+  async function reconnect(why) {
+    const wisp = normWisp($("wisp").value);
+    if (!/^wss?:\/\//i.test(wisp)) return;
+    try { currentWisp = null; await ensure(wisp); sys(`transport reconnected (${why})`); }
+    catch (e) { addLine(`${hms(Date.now())}  reconnect failed: ${e.message}`, { bad: true }); }
+  }
+  $("treconnect").onclick = () => reconnect("manual");
+  let hiddenAt = 0;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) hiddenAt = Date.now();
+    else if (hiddenAt && conn && Date.now() - hiddenAt > 20000) reconnect("page was in the background");
+  });
+
   async function go() {
     const wisp = normWisp($("wisp").value);
     let url = $("url").value.trim();
     if (!/^https?:\/\//i.test(url)) url = "https://" + url;
     try {
       status("");
-      localStorage.setItem("wisp", wisp);
+      try { localStorage.setItem("wisp", wisp); } catch {}
       await ensure(wisp);
       const href = new URL(url).href;
       sys("GO " + href);
