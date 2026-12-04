@@ -5,9 +5,29 @@ importScripts(__uv$config.sw || "/uv/uv.sw.js");
 
 const uv = new UVServiceWorker();
 
+// UV turns any error in a subresource request into an empty 500. Surface the real error in the log,
+// and hand the transport an ArrayBuffer instead of a Blob for request bodies (POST/PUT).
+function wrapBareClient() {
+  if (!uv.bareClient || typeof uv.bareClient.fetch !== "function") return;
+  const origFetch = uv.bareClient.fetch.bind(uv.bareClient);
+  uv.bareClient.fetch = async (url, init = {}) => {
+    const t0 = Date.now();
+    try {
+      if (typeof Blob !== "undefined" && init.body instanceof Blob) init = { ...init, body: await init.body.arrayBuffer() };
+      return await origFetch(url, init);
+    } catch (err) {
+      const msg = String((err && err.stack) || err).split("\n").slice(0, 3).join(" | ");
+      send({ kind: "error", method: init.method || "GET", dest: "transport", url: String(url).slice(0, 220), ms: Date.now() - t0, msg });
+      throw err;
+    }
+  };
+}
+
 // ---- connection log: every proxied request is broadcast to the page's Tools panel ----
 const logCh = new BroadcastChannel("uv-log");
 const send = (o) => { try { logCh.postMessage({ t: Date.now(), ...o }); } catch {} };
+
+wrapBareClient();
 
 // ---- WebKit hardening for images / audio / video ----
 const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
