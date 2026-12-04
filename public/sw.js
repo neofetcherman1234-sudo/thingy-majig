@@ -5,6 +5,10 @@ importScripts(__uv$config.sw || "/uv/uv.sw.js");
 
 const uv = new UVServiceWorker();
 
+// ---- connection log: every proxied request is broadcast to the page's Tools panel ----
+const logCh = new BroadcastChannel("uv-log");
+const send = (o) => { try { logCh.postMessage({ t: Date.now(), ...o }); } catch {} };
+
 // ---- WebKit hardening for images / audio / video ----
 const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
   avif: "image/avif", svg: "image/svg+xml", ico: "image/x-icon", mp4: "video/mp4", m4v: "video/mp4",
@@ -18,21 +22,20 @@ function realHref(reqUrl) {
 }
 const realPath = (reqUrl) => { try { return new URL(realHref(reqUrl)).pathname; } catch { return ""; } };
 
-const DEBUG = true; // logs failures and video chunk requests to the service worker console
-
+// returns { res, note }; note describes any change we made (shown in the log)
 async function fixup(req, res) {
   const media = ["image", "video", "audio"].includes(req.destination);
   const range = req.headers.get("range");
-  if (!(media || range) || (res.status !== 200 && res.status !== 206)) return res;
+  if (!(media || range) || (res.status !== 200 && res.status !== 206)) return { res, note: "" };
 
   const h = new Headers(res.headers);
-  let changed = false;
+  const notes = [];
 
   // Safari rejects media/images served with a missing or generic type
   const ct = h.get("content-type") || "";
   if (!ct || /octet-stream|binary/i.test(ct)) {
     const g = MIME[(realPath(req.url).split(".").pop() || "").toLowerCase()];
-    if (g) { h.set("content-type", g); changed = true; }
+    if (g) { h.set("content-type", g); notes.push("type->" + g); }
   }
 
   // Safari requires 206 + Content-Range for <video>/<audio>; slice ourselves if the origin ignored Range
@@ -44,28 +47,39 @@ async function fixup(req, res) {
       let start, end;
       if (m[1] === "") { start = Math.max(0, total - parseInt(m[2], 10)); end = total - 1; }
       else { start = parseInt(m[1], 10); end = m[2] ? Math.min(parseInt(m[2], 10), total - 1) : total - 1; }
-      if (start >= total) return new Response(null, { status: 416, headers: { "content-range": `bytes */${total}` } });
+      if (start >= total) return { res: new Response(null, { status: 416, headers: { "content-range": `bytes */${total}` } }), note: "416" };
       h.set("content-range", `bytes ${start}-${end}/${total}`);
       h.set("content-length", String(end - start + 1));
       h.set("accept-ranges", "bytes");
-      return new Response(buf.slice(start, end + 1), { status: 206, headers: h });
+      notes.push(`synthesized 206 (origin sent full ${total}B)`);
+      return { res: new Response(buf.slice(start, end + 1), { status: 206, headers: h }), note: notes.join("; ") };
     }
   }
-  if (res.status === 206 && !h.get("accept-ranges")) { h.set("accept-ranges", "bytes"); changed = true; }
-  return changed ? new Response(res.body, { status: res.status, statusText: res.statusText, headers: h }) : res;
+  if (res.status === 206 && !h.get("accept-ranges")) { h.set("accept-ranges", "bytes"); notes.push("added accept-ranges"); }
+  if (!notes.length) return { res, note: "" };
+  return { res: new Response(res.body, { status: res.status, statusText: res.statusText, headers: h }), note: notes.join("; ") };
 }
 
 async function handleRequest(event) {
   if (!uv.route(event)) return fetch(event.request);
-  const res = await uv.fetch(event);
-  if (DEBUG) {
-    const href = realHref(event.request.url);
-    if (res.status >= 400 || /videoplayback|googlevideo/.test(href))
-      console.log("[uv]", event.request.method, res.status, res.headers.get("content-type"), href.slice(0, 160));
+  const req = event.request, href = realHref(req.url).slice(0, 220), t0 = Date.now();
+  let res;
+  try { res = await uv.fetch(event); }
+  catch (err) {
+    const msg = String((err && err.message) || err);
+    send({ kind: "error", method: req.method, dest: req.destination, url: href, ms: Date.now() - t0, msg });
+    console.log("[uv] ERROR", req.method, href, msg);
+    return new Response("Proxy error: " + msg, { status: 502 });
   }
-  try { return await fixup(event.request, res); } catch { return res; }
+  let out = res, note = "";
+  try { ({ res: out, note } = await fixup(req, res)); } catch (e) { out = res; note = "fixup failed: " + e; }
+  send({ kind: "req", method: req.method, status: out.status, type: out.headers.get("content-type") || "",
+    len: out.headers.get("content-length") || "", range: req.headers.get("range") || "", dest: req.destination,
+    mode: req.mode, url: href, ms: Date.now() - t0, note });
+  if (out.status >= 400) console.log("[uv]", req.method, out.status, href);
+  return out;
 }
 
 self.addEventListener("install", () => self.skipWaiting());
-self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener("activate", (e) => { e.waitUntil(self.clients.claim()); send({ kind: "sw", msg: "service worker activated" }); });
 self.addEventListener("fetch", (event) => { event.respondWith(handleRequest(event)); });
