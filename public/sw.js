@@ -1,3 +1,33 @@
+// Safari workaround: make postMessage payloads cloneable (streams -> ArrayBuffer, etc.)
+const needsFix = (v, d = 0) => {
+  if (v instanceof ReadableStream || v instanceof Headers || v instanceof AbortSignal) return true;
+  if (d > 4 || !v || typeof v !== "object") return false;
+  if (Array.isArray(v)) return v.some((x) => needsFix(x, d + 1));
+  if (Object.getPrototypeOf(v) === Object.prototype) return Object.values(v).some((x) => needsFix(x, d + 1));
+  return false;
+};
+const clean = async (v, d = 0) => {
+  if (v instanceof ReadableStream) return await new Response(v).arrayBuffer();
+  if (v instanceof Headers) return Object.fromEntries(v);
+  if (v instanceof AbortSignal) return undefined;
+  if (d > 4 || !v || typeof v !== "object") return v;
+  if (Array.isArray(v)) return Promise.all(v.map((x) => clean(x, d + 1)));
+  if (Object.getPrototypeOf(v) === Object.prototype) {
+    const o = {};
+    for (const k of Object.keys(v)) o[k] = await clean(v[k], d + 1);
+    return o;
+  }
+  return v;
+};
+
+const origPost = MessagePort.prototype.postMessage;
+MessagePort.prototype.postMessage = function (msg, opts) {
+  if (!needsFix(msg)) return origPost.call(this, msg, opts);
+  const list = (Array.isArray(opts) ? opts : (opts && opts.transfer) || [])
+    .filter((x) => !(x instanceof ReadableStream));
+  clean(msg).then((m) => origPost.call(this, m, list));
+};
+
 importScripts("/baremux/index.js");
 importScripts("/uv/uv.bundle.js");
 importScripts("/uv/uv.config.js");
