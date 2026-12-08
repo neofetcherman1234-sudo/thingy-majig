@@ -10,17 +10,24 @@ const uv = new UVServiceWorker();
 function wrapBareClient() {
   if (!uv.bareClient || typeof uv.bareClient.fetch !== "function") return;
   const origFetch = uv.bareClient.fetch.bind(uv.bareClient);
-  uv.bareClient.fetch = async (url, init = {}) => {
-    const t0 = Date.now();
-    try {
-      if (typeof Blob !== "undefined" && init.body instanceof Blob) init = { ...init, body: await init.body.arrayBuffer() };
-      return await origFetch(url, init);
-    } catch (err) {
-      const msg = String((err && err.stack) || err).split("\n").slice(0, 3).join(" | ");
-      send({ kind: "error", method: init.method || "GET", dest: "transport", url: String(url).slice(0, 220), ms: Date.now() - t0, msg });
-      throw err;
+uv.bareClient.fetch = async (url, init = {}) => {
+  const t0 = Date.now();
+  try {
+    const b = init.body;
+    if (b != null && typeof b !== "string" && !(b instanceof ArrayBuffer) && !ArrayBuffer.isView(b)) {
+      init = { ...init, body: await new Response(b).arrayBuffer() };
     }
-  };
+    if (init.headers instanceof Headers) {
+      init = { ...init, headers: Object.fromEntries(init.headers) };
+    }
+    return await origFetch(url, init);
+  } catch (err) {
+    // same as before, but include the error name too
+    const msg = (err && err.name ? err.name + ": " : "") + String((err && err.stack) || err).split("\n").slice(0, 3).join(" | ");
+    send({ kind: "error", method: init.method || "GET", dest: "transport", url: String(url).slice(0, 220), ms: Date.now() - t0, msg });
+    throw err;
+  }
+};
 }
 
 // ---- connection log: every proxied request is broadcast to the page's Tools panel ----
